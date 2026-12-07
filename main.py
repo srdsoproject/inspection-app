@@ -80,6 +80,7 @@ INSPECTIONS_COL_MAP = {
     "Deficiency": 9,        # Column J - Deficiency noted
     "InspectionBy": 10,      # Column K - Inspection By / Designation & HQ
     "ActionBy": 11,           # Column L - Action By
+    "Remarks": 12,
 }
 
 # Characters used for the CAPTCHA text. Visually-confusable characters
@@ -611,37 +612,69 @@ def connect_to_inspections_sheet():
 
 @st.cache_data(ttl=30)
 def load_inspections_data():
-    """Load the 'Inspections' sheet using fixed column letters (see INSPECTIONS_COL_MAP)
-    rather than header names, since the sheet header text may not match exactly."""
+    """Load the 'Inspections' sheet using fixed column letters (see INSPECTIONS_COL_MAP).
+    'Head' is not in this sheet, so it is looked up from the main database sheet."""
     cols = list(INSPECTIONS_COL_MAP.keys())
     try:
         ws = connect_to_inspections_sheet()
         values = ws.get_all_values()
         if not values or len(values) < 2:
-            return pd.DataFrame(columns=cols + ["Date_parsed"])
+            return pd.DataFrame(columns=cols + ["Head", "Date_parsed"])
 
         max_idx = max(INSPECTIONS_COL_MAP.values())
         records = []
-        for row in values[1:]:  # skip header row
+        for row in values[1:]:
             if len(row) <= max_idx:
                 row = row + [""] * (max_idx + 1 - len(row))
             records.append({name: row[idx].strip() for name, idx in INSPECTIONS_COL_MAP.items()})
 
         df = pd.DataFrame(records)
-        # Drop fully blank rows
         df = df[df[cols].apply(lambda r: any(str(v).strip() for v in r), axis=1)].reset_index(drop=True)
 
-        # Parse dates - try the default parser first, then fall back to day-first
+        # Parse dates
         df["Date_parsed"] = pd.to_datetime(df["Date"], errors="coerce")
         mask = df["Date_parsed"].isna() & (df["Date"].astype(str).str.strip() != "")
         if mask.any():
             df.loc[mask, "Date_parsed"] = pd.to_datetime(df.loc[mask, "Date"], errors="coerce", dayfirst=True)
 
+        # ---- Skip rule 1: missing / unparseable date of inspection ----
+        df = df[df["Date_parsed"].notna()].reset_index(drop=True)
+
+        # ---- Look up Head from the database sheet ----
+        def _norm(s):
+            return re.sub(r"\s+", " ", str(s).lower()).strip()
+
+        full_lookup, text_lookup = {}, {}
+        db = load_data()
+        if db is not None and not db.empty:
+            for _, r in db.iterrows():
+                head = str(r.get("Head", "")).strip()
+                text = _norm(r.get("Deficiencies Noted", ""))
+                if not head or not text:
+                    continue
+                d = r.get("Date of Inspection")
+                dkey = d.strftime("%Y-%m-%d") if pd.notna(d) else ""
+                full_lookup.setdefault((text, dkey, _norm(r.get("Location", ""))), head)
+                text_lookup.setdefault(text, head)
+
+        def _find_head(row):
+            text = _norm(row["Deficiency"])
+            key = (text, row["Date_parsed"].strftime("%Y-%m-%d"), _norm(row["Location"]))
+            return full_lookup.get(key) or text_lookup.get(text, "")
+
+        df["Head"] = df.apply(_find_head, axis=1)
+
+        # ---- Skip rule 2: Head is "Others" AND Action By not assigned ----
+        unassigned = df["ActionBy"].str.strip().str.lower().isin(
+            ["", "not assigned", "n/a", "na", "-"]
+        )
+        is_others = df["Head"].str.strip().str.lower().isin(["others", "other"])
+        df = df[~(is_others & unassigned)].reset_index(drop=True)
+
         return df
     except Exception as e:
         st.error(f"❌ Error loading Inspections sheet: {str(e)}")
-        return pd.DataFrame(columns=cols + ["Date_parsed"])
-
+        return pd.DataFrame(columns=cols + ["Head", "Date_parsed"])
 
 def build_whatsapp_message(name, phone, designation_hq, insp_date_str, sections, submitted_dt=None):
     """Build a WhatsApp-formatted Safety Inspection Report matching the S.A.R.A.L template.
@@ -650,7 +683,7 @@ def build_whatsapp_message(name, phone, designation_hq, insp_date_str, sections,
               deficiencies is a list of (deficiency_text, action_by) tuples.
     """
     lines = [
-        "*SAFETY INSPECTION REPORT*",
+        "*Sir, FEEDBACK OF YOUR SAFETY INSPECTION REPORT*",
         "_Solapur Division • Central Railway_",
         f"*Inspecting Official(s):* {name or 'N/A'}",
         f"*Designation & HQ:* {designation_hq or 'N/A'}",
@@ -661,9 +694,10 @@ def build_whatsapp_message(name, phone, designation_hq, insp_date_str, sections,
         lines.append(f"*{i}. {str(sec_type).strip().upper()}*")
         lines.append(str(sec_location).strip())
         lines.append("*Deficiencies:*")
-        for j, (defect_text, action_by) in enumerate(deficiencies, start=1):
+        for j, (defect_text, action_by, remarks) in enumerate(deficiencies, start=1):
             lines.append(f"{j}. {defect_text}")
-            lines.append(f"   Action By: {action_by if str(action_by).strip() else 'Not Assigned'}")
+            if remarks:
+                lines.append(f"*{remarks}*")
 
     lines.append("Photos: 0")
     lines.append(f"*Division:* Solapur • {phone or 'N/A'}")
@@ -675,6 +709,7 @@ def build_whatsapp_message(name, phone, designation_hq, insp_date_str, sections,
     lines.append(f"*Total Inspections:* {len(sections)}")
     lines.append("_Auto-generated via Safety Inspection App_")
     lines.append("Safety Department • Solapur Division")
+    lines.append("THANK YOU")
 
     return "\n".join(lines)
 
@@ -891,7 +926,7 @@ FOOTPLATE_ROUTES = list(FOOTPLATE_ROUTE_HIERARCHY.keys())
 ALL_FOOTPLATE_LOCATIONS = FOOTPLATE_ROUTES + [sub for subs in FOOTPLATE_ROUTE_HIERARCHY.values() for sub in subs]
 ALL_LOCATIONS = STATION_LIST + GATE_LIST + ALL_FOOTPLATE_LOCATIONS
 
-HEAD_LIST = ["", "ELECT/TRD", "ELECT/G", "ELECT/TRO", "SIGNAL & TELECOM", "OPTG", "MECHANICAL", 'SAFETY',
+HEAD_LIST = ["", "ELECT/TRD", "ELECT/G", "ELECT/TRO", "SIGNAL & TELECOM", "OPTG", "MECHANICAL",
              "ENGINEERING", "COMMERCIAL", 'PERSONNEL', 'SECURITY', "FINANCE", "MEDICAL", "STORE", 'GSU']
 
 SUBHEAD_LIST = {
@@ -905,7 +940,7 @@ SUBHEAD_LIST = {
              "SM OFFICE DEFICIENCIES/ASSETS", "MISC"],
     "ENGINEERING": ["IOW WORKS (Other)", "IOW WORKS (Safety Related)", "PWI (Track Related)", 'LC GATE DEFICIENCIES', 'P&C', 'WORKSITE', 'Trespass/CRO'],
     "COMMERCIAL": ["REQUIREMENT/ASSETS", "CLEANLINESS/COAL BAGS", "PASSENGER AMENITIES", "STAFF (RAILWAY/CONTRACT)", "MISC"],
-    "FINANCE": ["MISC"], "MEDICAL": ["MISC"], "STORE": ["MISC"], "GSU": ["IOW WORKS (Other)", "IOW WORKS (Safety Related)"], "SAFETY": ["MISC"],
+    "FINANCE": ["MISC"], "MEDICAL": ["MISC"], "STORE": ["MISC"], "GSU": ["IOW WORKS (Other)", "IOW WORKS (Safety Related)"]
 }
 
 INSPECTION_BY_LIST = [""] + ["HQ OFFICER CCE/CR", 'DRM/SUR', 'ADRM', 'Sr.DSO', 'Sr.DOM', 'Sr.DEN/S', 'Sr.DEN/C', 'Sr.DEN/Co', 'Sr.DSTE',
@@ -1429,7 +1464,25 @@ if st.session_state.df is None:
 # =========================================================================
 # MAIN TABS
 # =========================================================================
-tabs = st.tabs(["📝 View Records", "📊 Analytics", "📨 Inspections", " 💡Smart Analysis"])
+tabs = st.tabs(["📝 View Records", "📊 Analytics", "📨 Inspections", " 💡Smart Analysis", "🤖 Ask SARAL"])
+
+# ---- Ask SARAL (AI chatbot) ----
+# Kept ABOVE the other tabs on purpose: the other tabs call st.stop() in some
+# situations, and any code placed after them would never run.
+with tabs[4]:
+    try:
+        from saral_chatbot import render_saral_chatbot, add_status
+        _chat_src = st.session_state.df
+        if _chat_src is None or _chat_src.empty:
+            st.info("No data available yet for the chatbot.")
+        else:
+            _chat_df = add_status(_chat_src, classify_feedback)
+            render_saral_chatbot({"Deficiencies": _chat_df})
+    except ModuleNotFoundError as _e:
+        st.error(f"Chatbot module missing: {_e}. Keep saral_chatbot.py in the same folder as this file "
+                 f"and install the 'google-genai' and 'openpyxl' packages.")
+    except Exception as _e:
+        st.error(f"Ask SARAL could not start: {type(_e).__name__}: {_e}")
 
 with tabs[0]:
     df = st.session_state.df
@@ -2110,10 +2163,10 @@ with tabs[2]:
                         sections = []
                         for (sec_type, sec_location), sec_rows in sub.groupby(["Type", "Location"], sort=False):
                             deficiencies = [
-                                (str(row["Deficiency"]).strip(), str(row["ActionBy"]).strip())
-                                for _, row in sec_rows.iterrows()
-                                if str(row["Deficiency"]).strip()
-                            ]
+    (str(row["Deficiency"]).strip(), str(row["ActionBy"]).strip(), str(row["Remarks"]).strip())
+    for _, row in sec_rows.iterrows()
+    if str(row["Deficiency"]).strip()
+]
                             if deficiencies:
                                 sections.append((sec_type, sec_location, deficiencies))
 
@@ -2158,10 +2211,7 @@ with tabs[2]:
                                 )
 
 with tabs[3]:
-
-
-
-    
+   
     # ---------------------------------------------------------------------------
     # Import unified dashboard module (same folder or on PYTHONPATH)
     # ---------------------------------------------------------------------------
@@ -2183,6 +2233,7 @@ with tabs[3]:
         "commercial": ("Commercial", "commercial", "commercial"),
         "mechanical": ("Mechanical", "mechanical", "mechanical"),
         "snt": ("S&T / Signal & Telecom", "snt", "snt"),
+        "gsu": ("GSU","gsu", "gsu"),
     }
     
     # Expected output filenames from detailed generators (may vary slightly)
